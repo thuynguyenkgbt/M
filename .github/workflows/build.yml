@@ -1,0 +1,210 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+      - name: Create files
+        run: |
+          mkdir -p app/src/main/java/com/example/livesub
+          cat > gradle.properties << 'EOF'
+          android.useAndroidX=true
+          android.enableJetifier=true
+          EOF
+          cat > settings.gradle.kts << 'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = "LiveSub"
+          include(":app")
+          EOF
+          cat > build.gradle.kts << 'EOF'
+          plugins { id("com.android.application") version "8.5.2" apply false; id("org.jetbrains.kotlin.android") version "1.9.24" apply false }
+
+          allprojects {
+            configurations.all {
+              resolutionStrategy {
+                force("com.google.firebase:firebase-common:20.4.0")
+                force("com.google.firebase:firebase-components:17.1.0")
+                force("com.google.android.gms:play-services-base:18.5.0")
+                force("com.google.android.gms:play-services-tasks:18.2.0")
+              }
+            }
+          }
+          EOF
+          cat > app/build.gradle.kts << 'EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+            namespace = "com.example.livesub"; compileSdk = 34
+            defaultConfig { applicationId = "com.example.livesub"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+            compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = "17" }
+            packaging {
+              resources {
+                excludes += "/META-INF/{AL2.0,LGPL2.1}"
+              }
+            }
+          }
+          dependencies {
+            implementation("androidx.core:core-ktx:1.13.1")
+            implementation("com.google.mlkit:text-recognition:16.0.1")
+            implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <application android:label="LiveSub" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".CapService" android:foregroundServiceType="mediaProjection" android:exported="false"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/livesub/MainActivity.kt << 'EOF'
+          package com.example.livesub
+          import android.app.*
+          import android.content.*
+          import android.graphics.*
+          import android.hardware.display.*
+          import android.media.*
+          import android.media.projection.*
+          import android.net.Uri
+          import android.os.*
+          import android.provider.Settings
+          import android.view.*
+          import android.widget.*
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import org.json.JSONArray
+          import java.net.*
+          class CapService : Service() {
+            override fun onBind(i: Intent?) = null
+            override fun onStartCommand(i: Intent?, f: Int, s: Int): Int {
+              val nm = getSystemService(NotificationManager::class.java)
+              nm.createNotificationChannel(NotificationChannel("c", "LiveSub", NotificationManager.IMPORTANCE_LOW))
+              startForeground(1, Notification.Builder(this, "c").setContentTitle("LiveSub dang dich").setSmallIcon(android.R.drawable.ic_dialog_info).build())
+              return START_STICKY
+            }
+          }
+          class MainActivity : Activity() {
+            lateinit var sp: SharedPreferences
+            var ov: TextView? = null; var wm: WindowManager? = null
+            var proj: MediaProjection? = null; var reader: ImageReader? = null; var vd: VirtualDisplay? = null
+            var busy = false; var last = ""; val handler = Handler(Looper.getMainLooper())
+            fun label(t: String) = TextView(this).apply { text = t; textSize = 17f; setTextColor(Color.WHITE); setPadding(0, 28, 0, 8) }
+            fun choice(root: LinearLayout, title: String, items: Array<String>, key: String, def: Int) { root.addView(label(title)); val row = LinearLayout(this); row.orientation = LinearLayout.HORIZONTAL; val btns = ArrayList<Button>(); fun paint() { val sel = sp.getInt(key, def); for ((i, b) in btns.withIndex()) { b.setBackgroundColor(if (i == sel) Color.parseColor("#1E88E5") else Color.parseColor("#263238")); b.setTextColor(Color.WHITE) } }; for ((i, t) in items.withIndex()) { val b = Button(this); b.text = t; b.isAllCaps = false; b.textSize = 13f; b.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f); b.setOnClickListener { sp.edit().putInt(key, i).apply(); paint() }; btns.add(b); row.addView(b) }; paint(); root.addView(row) }
+            override fun onCreate(b: Bundle?) {
+              super.onCreate(b); sp = getSharedPreferences("s", MODE_PRIVATE)
+              val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL; root.setPadding(36, 36, 36, 36); root.setBackgroundColor(Color.parseColor("#121212"))
+              root.addView(TextView(this).apply { text = "LiveSub - Dich phu de"; textSize = 24f; setTextColor(Color.WHITE) })
+              root.addView(label("Buoc 1: Quyen hien thi tren ung dung khac"))
+              root.addView(Button(this).apply { text = "Cap quyen hien thi"; setOnClickListener { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) } })
+              root.addView(label("Buoc 2: Ngon ngu dich den"))
+              choice(root, "Dich sang", arrayOf("Viet", "Anh", "Trung", "Nhat", "Han"), "lang", 0)
+              root.addView(label("Buoc 3: Chu tren man hinh la tieng gi"))
+              choice(root, "Nhan dang chu", arrayOf("Latin/Anh", "Trung"), "script", 0)
+              root.addView(label("Hien thi phu de")); choice(root, "Font chu", arrayOf("Mac dinh", "Khong chan", "Co chan", "Dam"), "font", 0); choice(root, "Mau chu", arrayOf("Trang", "Vang", "Xanh nhat"), "color", 2); choice(root, "Vien chu den", arrayOf("Tat", "Bat"), "outline", 1); choice(root, "Nen sau chu", arrayOf("Tat", "Bat"), "bg", 0); choice(root, "Song ngu", arrayOf("Tat", "Bat"), "bilingual", 0)
+              choice(root, "Co chu", arrayOf("Nho", "Vua", "Lon"), "size", 1)
+              root.addView(label("Buoc 4: Bat dau"))
+              root.addView(Button(this).apply { text = "BAT DICH"; setOnClickListener { start() } })
+              root.addView(Button(this).apply { text = "Tat dich"; setOnClickListener { stopAll() } })
+              setContentView(ScrollView(this).apply { addView(root) })
+            }
+            fun start() {
+              if (!Settings.canDrawOverlays(this)) { Toast.makeText(this, "Cap quyen hien thi truoc", Toast.LENGTH_LONG).show(); return }
+              val mpm = getSystemService(MediaProjectionManager::class.java)
+              startActivityForResult(mpm.createScreenCaptureIntent(), 7)
+            }
+            override fun onActivityResult(r: Int, c: Int, d: Intent?) {
+              if (r != 7 || c != RESULT_OK || d == null) return
+              startForegroundService(Intent(this, CapService::class.java))
+              val mpm = getSystemService(MediaProjectionManager::class.java)
+              proj = mpm.getMediaProjection(c, d)
+              showOverlay(); startCapture()
+              Toast.makeText(this, "Dang dich, mo video len", Toast.LENGTH_LONG).show(); moveTaskToBack(true)
+            }
+            fun showOverlay() {
+              wm = getSystemService(WindowManager::class.java)
+              val font = sp.getInt("font", 0); val color = sp.getInt("color", 2); val outline = sp.getInt("outline", 1); val bg = sp.getInt("bg", 0)
+              val sz = intArrayOf(16, 20, 26)[sp.getInt("size", 1)]
+              val t = TextView(this)
+              t.setTextColor(Color.WHITE)
+              t.textSize = sz.toFloat()
+              t.setTextColor(when (color) { 1 -> Color.YELLOW; 2 -> Color.parseColor("#B3E5FC"); else -> Color.WHITE })
+              t.typeface = when (font) { 1 -> Typeface.SANS_SERIF; 2 -> Typeface.SERIF; 3 -> Typeface.DEFAULT_BOLD; else -> Typeface.DEFAULT }
+              if (outline == 1) t.setShadowLayer(6f, 0f, 0f, Color.BLACK)
+              t.setBackgroundColor(if (bg == 1) 0xCC000000.toInt() else Color.TRANSPARENT)
+              t.setPadding(24, 10, 24, 10); t.gravity = Gravity.CENTER; t.maxLines = 4; t.visibility = View.GONE
+              ov = t
+              val lp = WindowManager.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, PixelFormat.TRANSLUCENT)
+              lp.gravity = Gravity.BOTTOM; lp.y = 120
+              wm?.addView(t, lp)
+            }
+            fun show(s: String) { runOnUiThread { ov?.text = s; ov?.visibility = if (s.isBlank()) View.GONE else View.VISIBLE } }
+            fun startCapture() {
+              val m = resources.displayMetrics; val w = m.widthPixels; val h = m.heightPixels
+              reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+              vd = proj?.createVirtualDisplay("cap", w, h, m.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader?.surface, null, null)
+              handler.post(object : Runnable { override fun run() { grab(w, h); handler.postDelayed(this, 1500) } })
+            }
+            fun grab(w: Int, h: Int) {
+              if (busy) return
+              val img = try { reader?.acquireLatestImage() } catch (e: Exception) { null } ?: return
+              try {
+                val plane = img.planes[0]; val buf = plane.buffer; val ps = plane.pixelStride; val rs = plane.rowStride
+                val bmp = Bitmap.createBitmap(rs / ps, h, Bitmap.Config.ARGB_8888); bmp.copyPixelsFromBuffer(buf)
+                val crop = Bitmap.createBitmap(bmp, 0, h / 2, w, h / 2)
+                busy = true; ocr(crop)
+              } catch (e: Exception) { busy = false } finally { img.close() }
+            }
+            fun ocr(bmp: Bitmap) {
+              val rec = when (sp.getInt("script", 0)) {
+                1 -> TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+                else -> TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+              }
+              rec.process(InputImage.fromBitmap(bmp, 0)).addOnSuccessListener { r ->
+                val t = r.text.replace("\n", " ").trim()
+                if (t.length < 2 || t == last) { busy = false; return@addOnSuccessListener }
+                last = t; translate(t)
+              }.addOnFailureListener { busy = false }
+            }
+            fun translate(t: String) {
+              Thread {
+                try {
+                  val tl = arrayOf("vi", "en", "zh-CN", "ja", "ko")[sp.getInt("lang", 0)]
+                  val u = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=" + tl + "&dt=t&q=" + URLEncoder.encode(t, "UTF-8")
+                  val s = URL(u).openConnection().apply { setRequestProperty("User-Agent", "Mozilla/5.0") }.getInputStream().bufferedReader().readText()
+                  val arr = JSONArray(s).getJSONArray(0); val sb = StringBuilder()
+                  for (i in 0 until arr.length()) sb.append(arr.getJSONArray(i).getString(0))
+                  val o = sb.toString(); val bilingual = sp.getInt("bilingual", 0)
+                  show(if (bilingual == 1) t + "\n" + o else o)
+                } catch (e: Exception) { show(t) }
+                busy = false
+              }.start()
+            }
+            fun stopAll() { handler.removeCallbacksAndMessages(null); try { vd?.release(); proj?.stop(); ov?.let { wm?.removeView(it) } } catch (e: Exception) {}; ov = null; stopService(Intent(this, CapService::class.java)) }
+          }
+          EOF
+      - name: Build APK
+        run: gradle assembleDebug
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiveSub-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
